@@ -1,0 +1,92 @@
+# push 到 main 就自動測試、建映像檔、部署到 Cloud Run。
+# 全程沒有服務帳戶金鑰：用 Workload Identity Federation 把 GitHub 發的 OIDC 權杖換成 Google 短效憑證。
+name: deploy-cloud-run
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  PROJECT_ID: dong-dong-gcp-3
+  REGION: asia-east1
+  SERVICE: do-14-hello
+  IMAGE: asia-east1-docker.pkg.dev/dong-dong-gcp-3/do-14-repo/do-14-hello
+  WIF_PROVIDER: projects/600195576280/locations/global/workloadIdentityPools/do-14-pool/providers/do-14-github
+  DEPLOYER_SA: do-14-deployer@dong-dong-gcp-3.iam.gserviceaccount.com
+  RUNTIME_SA: do-14-run@dong-dong-gcp-3.iam.gserviceaccount.com
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read          # 測試只要讀程式碼，拿不到 Google 憑證
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python -m unittest -v
+
+  deploy:
+    needs: test               # 測試沒過就不部署
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write         # 允許這個 job 向 GitHub 要 OIDC 權杖（通行證）
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 看 GitHub 發的通行證寫了什麼（只印欄位，不印權杖）
+        run: |
+          JWT=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://iam.googleapis.com/$WIF_PROVIDER" | jq -r .value)
+          python3 - "$JWT" <<'PY'
+          import sys, json, base64
+          p = sys.argv[1].split(".")[1]; p += "=" * (-len(p) % 4)
+          c = json.loads(base64.urlsafe_b64decode(p))
+          keys = ["iss", "sub", "repository", "repository_id", "repository_owner_id", "ref"]
+          out = {k: c[k] for k in keys}; out["valid_seconds"] = c["exp"] - c["iat"]
+          print(json.dumps(out, indent=2))
+          PY
+
+      - id: auth
+        name: 換 Google 短效憑證（Workload Identity Federation）
+        uses: google-github-actions/auth@v3
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.DEPLOYER_SA }}
+          token_format: access_token
+
+      - name: 確認憑證是誰、多久過期（不印權杖）
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          jq '{type, token_url, service_account_impersonation_url}' "$GOOGLE_APPLICATION_CREDENTIALS"
+          curl -sS -d "access_token=$ACCESS_TOKEN" https://oauth2.googleapis.com/tokeninfo | jq '{email, expires_in}'
+
+      - uses: docker/login-action@v4
+        with:
+          registry: asia-east1-docker.pkg.dev
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+
+      - id: build
+        name: 建映像檔並推到 Artifact Registry
+        run: |
+          TAG=${GITHUB_SHA::7}
+          docker build -t "$IMAGE:$TAG" .
+          docker push "$IMAGE:$TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - id: deploy
+        uses: google-github-actions/deploy-cloudrun@v3
+        with:
+          service: ${{ env.SERVICE }}
+          region: ${{ env.REGION }}
+          image: ${{ env.IMAGE }}:${{ steps.build.outputs.tag }}
+          env_vars: APP_VERSION=${{ steps.build.outputs.tag }}
+          flags: --service-account=${{ env.RUNTIME_SA }}
+
+      - run: echo "部署完成：${{ steps.deploy.outputs.url }}"
