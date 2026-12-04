@@ -64,7 +64,7 @@ jobs:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
         run: |
           jq '{type, token_url, service_account_impersonation_url}' "$GOOGLE_APPLICATION_CREDENTIALS"
-          curl -sS -d "access_token=$ACCESS_TOKEN" https://oauth2.googleapis.com/tokeninfo | jq '{email, expires_in}'
+          curl -sS -d "access_token=$ACCESS_TOKEN" https://oauth2.googleapis.com/tokeninfo | jq '{scope, expires_in}'
 
       - uses: docker/login-action@v4
         with:
